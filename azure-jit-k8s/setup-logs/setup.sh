@@ -42,7 +42,7 @@ usage() {
   echo "  --cdx-level-logging   (Optional) Enable Cloudanix level logging (default: false)"
   echo "  --cdx-endpoint        (Optional) Cloudanix API endpoint URL (overrides default)"
   echo "  --cdx-auth-token      (Optional) CDX token"
-  echo "  --dc                  (Optional) Cloudanix data center (US, IN, MC1, EW1)"
+  echo "  --dc                  (Optional) Cloudanix data center (US, IN, EW1)"
   echo ""
   echo "Example:"
   echo "  $0 --clusters \"aks-prod-1\" --region \"eastus\" --package-url \"https://store.blob.core.windows.net/...?sig=...\""
@@ -76,7 +76,7 @@ if [[ "$CDX_LEVEL_LOGGING" == "true" && -z "$CDX_AUTH_TOKEN" ]]; then
 fi
 
 if [[ "$CDX_LEVEL_LOGGING" == "true" && -z "$CDX_DC" ]]; then
-  echo "Error: --dc is required when --cdx-level-logging is true. Valid values: US, IN, MC1, EW1"
+  echo "Error: --dc is required when --cdx-level-logging is true. Valid values: US, IN, EW1"
   usage
 fi
 
