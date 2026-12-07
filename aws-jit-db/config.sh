@@ -14,7 +14,7 @@ SETUP_DISPLAY_NAME="AWS JIT Database"
 # SCOPE MODES
 # =============================================================================
 
-SCOPE_MODES=("new-vpc" "existing-vpc" "same-account" "onboard-peered" "onboard-new-account" "update-images")
+SCOPE_MODES=("new-vpc" "existing-vpc" "same-account" "onboard-peered" "onboard-new-account" "update-images" "migrate-pull-through")
 SCOPE_MODE_LABELS=(
     "New VPC (cross-account DB with VPC peering)"
     "Existing VPC (cross-account DB, first setup)"
@@ -22,6 +22,7 @@ SCOPE_MODE_LABELS=(
     "Onboard new DB in an already-peered VPC (whitelist RDS only, no new infra)"
     "Onboard first DB from a new account (peer + role setup, reuse existing bastion)"
     "Update image version (choose ECS services and a tag)"
+    "Switch private ECR images to public pull-through cache"
 )
 
 # =============================================================================
@@ -38,9 +39,10 @@ STEPS_FOR_MODE["existing-vpc"]="02-install-workloads-existing-vpc 05-extend-role
 STEPS_FOR_MODE["same-account"]="02-install-workloads-same-account 07-update-assume-role 08-create-permission-set"
 STEPS_FOR_MODE["onboard-peered"]="09-onboard-rds-peered"
 STEPS_FOR_MODE["onboard-new-account"]="10-onboard-peering 04-accept-peering 05-extend-role-permissions 06-extend-role-trust 07-update-assume-role"
-# update-images is handled in setup.sh before the step runner. The entry is
-# here so the mode stays defined with the others.
+# update-images and migrate-pull-through are handled in setup.sh before the
+# step runner. The entries are here so the modes stay defined with the others.
 STEPS_FOR_MODE["update-images"]="11-update-images"
+STEPS_FOR_MODE["migrate-pull-through"]="migrate-to-public-ecr"
 
 # Scope modes that install ECS workloads (and therefore need image sourcing set
 # up: either a pull-through cache by default, or a prepended sync step with
@@ -71,6 +73,7 @@ STEP_ACCOUNT["08-create-permission-set"]="management"
 STEP_ACCOUNT["09-onboard-rds-peered"]="db-account"
 STEP_ACCOUNT["10-onboard-peering"]="jit-workload"
 STEP_ACCOUNT["11-update-images"]="current"
+STEP_ACCOUNT["migrate-to-public-ecr"]="current"
 
 # =============================================================================
 # STEP DISPLAY LABELS
@@ -90,6 +93,7 @@ STEP_LABELS["08-create-permission-set"]="Create SSO Permission Set"
 STEP_LABELS["09-onboard-rds-peered"]="Whitelist New RDS (Already-Peered VPC)"
 STEP_LABELS["10-onboard-peering"]="Peer Hub to New DB Account VPC"
 STEP_LABELS["11-update-images"]="Update ECS image versions"
+STEP_LABELS["migrate-to-public-ecr"]="Switch private ECR images to public pull-through cache"
 
 # =============================================================================
 # ACCOUNT LABELS (for display in account switch banners)

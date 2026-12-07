@@ -213,6 +213,15 @@ else
     rm -f "${TARGET_DIR}/bulk-onboard.sh" 2>/dev/null || true
 fi
 
+# Standalone migration for customers still on private ECR image copies.
+# Optional so products without it still install.
+if cdx_curl "${REPO_BASE}/${SELECTED}/migrate-to-public-ecr.sh" -o "${TARGET_DIR}/migrate-to-public-ecr.sh" 2>/dev/null; then
+    chmod +x "${TARGET_DIR}/migrate-to-public-ecr.sh"
+    echo -e "  ${G}✓${R} ${SELECTED}/migrate-to-public-ecr.sh"
+else
+    rm -f "${TARGET_DIR}/migrate-to-public-ecr.sh" 2>/dev/null || true
+fi
+
 # Download step scripts by listing from a manifest
 # We fetch the steps manifest (one filename per line)
 STEPS_MANIFEST=$(cdx_curl "${REPO_BASE}/${SELECTED}/steps/MANIFEST" 2>/dev/null || echo "")

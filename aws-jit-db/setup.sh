@@ -138,6 +138,7 @@ if [[ -f "$STATE_FILE" ]]; then
         prompt_selection "What do you want to do?" \
             "Resume from where you left off" \
             "Update image version on existing ECS services" \
+            "Switch private ECR images to public pull-through cache" \
             "Start fresh (deletes the existing state)" || {
             error "No option selected."
             exit 1
@@ -150,6 +151,9 @@ if [[ -f "$STATE_FILE" ]]; then
                 ;;
             "Update image version on existing ECS services")
                 SELECTED_SCOPE_MODE="update-images"
+                ;;
+            "Switch private ECR images to public pull-through cache")
+                SELECTED_SCOPE_MODE="migrate-pull-through"
                 ;;
             *)
                 rm -f "$STATE_FILE"
@@ -199,6 +203,21 @@ if [[ "$SELECTED_SCOPE_MODE" == "update-images" ]]; then
         exit 1
     fi
     bash "$_update_script"
+    exit $?
+fi
+
+# Customers onboarded with the old private ECR sync keep image copies under
+# cloudanix/ecr-aws-jit-*. This points those services at the public pull-through
+# cache and rolls a tag. It does not read or write .state.json.
+if [[ "$SELECTED_SCOPE_MODE" == "migrate-pull-through" ]]; then
+    info "This switches existing services from private ECR copies to the public pull-through cache and rolls out an image tag."
+    _migrate_script="$SCRIPT_DIR/migrate-to-public-ecr.sh"
+    if [[ ! -f "$_migrate_script" ]]; then
+        error "Migration script not found: $_migrate_script"
+        error "Re-run the installer so this script is downloaded."
+        exit 1
+    fi
+    bash "$_migrate_script"
     exit $?
 fi
 
