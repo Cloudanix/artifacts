@@ -288,6 +288,14 @@ if [[ "$RESUME_MODE" == false ]]; then
             fi
         fi
 
+        # Skip peering-only fields when SETUP_PEERING=false
+        if [[ "$field_name" == "DB_VPC_ID" || "$field_name" == "DB_VPC_CIDR" ]]; then
+            _sp=$(get_config_value "$STATE_FILE" "SETUP_PEERING" 2>/dev/null || echo "true")
+            if [[ "$_sp" == "false" ]]; then
+                continue
+            fi
+        fi
+
         # Resolve auto-defaults
         if [[ "$field_default" == "__AUTO_SSO__" ]]; then
             field_default="${_SSO_INSTANCE_ARN:-}"
@@ -335,6 +343,11 @@ if [[ "$RESUME_MODE" == false ]]; then
             fi
         fi
 
+        if [[ "$field_name" == "DB_VPC_ID" || "$field_name" == "DB_VPC_CIDR" ]]; then
+            _sp=$(get_config_value "$STATE_FILE" "SETUP_PEERING" 2>/dev/null || echo "true")
+            [[ "$_sp" == "false" ]] && continue
+        fi
+
         stored_value=$(get_config_value "$STATE_FILE" "$field_name")
         if [[ "$field_sensitive" == "true" ]]; then
             masked=$(mask_sensitive "$stored_value")
@@ -378,6 +391,11 @@ if [[ "$RESUME_MODE" == true ]]; then
             [[ "$applies" == false ]] && continue
         fi
 
+        if [[ "$field_name" == "DB_VPC_ID" || "$field_name" == "DB_VPC_CIDR" ]]; then
+            _sp=$(get_config_value "$STATE_FILE" "SETUP_PEERING" 2>/dev/null || echo "true")
+            [[ "$_sp" == "false" ]] && continue
+        fi
+
         stored=$(get_config_value "$STATE_FILE" "$field_name")
         if [[ -z "$stored" ]]; then
             if [[ "$MISSING_CONFIG" == false ]]; then
@@ -412,19 +430,20 @@ if [[ "$RESUME_MODE" == true ]]; then
 fi
 
 # =============================================================================
-# OPTIONAL VPC PEERING (onboard-new-account)
+# OPTIONAL VPC PEERING (new-vpc, onboard-new-account)
 # =============================================================================
 # When the operator opts out of VPC peering (SETUP_PEERING=false), drop the
-# peering-creation step (10-onboard-peering). The acceptance step
-# (04-accept-peering) stays but runs in SG-whitelist-only mode. This lets a
-# customer that only needs role setup + SG whitelisting skip peering entirely.
-if [[ "$SELECTED_SCOPE_MODE" == "onboard-new-account" ]]; then
+# peering-creation step (03-setup-vpc-peering / 10-onboard-peering). The
+# acceptance step (04-accept-peering) stays but runs in SG-whitelist-only mode.
+# This lets a customer using Transit Gateway (or existing connectivity) skip
+# peering while still whitelisting the RDS security groups and setting up roles.
+if [[ "$SELECTED_SCOPE_MODE" == "new-vpc" || "$SELECTED_SCOPE_MODE" == "onboard-new-account" ]]; then
     _setup_peering=$(get_config_value "$STATE_FILE" "SETUP_PEERING")
     if [[ "$_setup_peering" == "false" ]]; then
         info "VPC peering disabled — skipping peering creation (role + SG whitelist only)"
         _filtered=()
         for _s in "${ALL_STEPS[@]}"; do
-            [[ "$_s" == "10-onboard-peering" ]] && continue
+            [[ "$_s" == "03-setup-vpc-peering" || "$_s" == "10-onboard-peering" ]] && continue
             _filtered+=("$_s")
         done
         ALL_STEPS=("${_filtered[@]}")

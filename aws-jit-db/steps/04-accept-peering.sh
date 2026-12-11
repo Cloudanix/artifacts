@@ -27,8 +27,9 @@ if [[ "$SETUP_PEERING" == "true" ]]; then
     require_env AWS_REGION PEERING_CONNECTION_ID DB_VPC_ID DB_SECURITY_GROUP_IDS
 else
     # No-peering mode: we only whitelist the DB security groups for the hub
-    # CIDR. Peering acceptance and route tables are skipped.
-    require_env AWS_REGION DB_SECURITY_GROUP_IDS HUB_VPC_CIDR
+    # CIDR (VPC_CIDR in new-vpc, HUB_VPC_CIDR in onboard-new-account).
+    # Peering acceptance and route tables are skipped.
+    require_env AWS_REGION DB_SECURITY_GROUP_IDS
 fi
 
 # VPC_CIDR is the hub (requester) CIDR. In onboard-new-account scope it's not a
