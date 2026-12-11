@@ -98,10 +98,14 @@ fi
 ensure_aad_ssh_login || exit 1
 
 JUMP_ID="$(az vm show --resource-group "$RG" --name "$JUMP_VM" --query id -o tsv)"
+JUMP_MI_PRINCIPAL_ID="$(az vm show --resource-group "$RG" --name "$JUMP_VM" --query identity.principalId -o tsv)"
 ensure_role "$OPERATOR_OBJECT_ID" User "Virtual Machine User Login" "$JUMP_ID"
 ensure_role "$OPERATOR_OBJECT_ID" User "Reader" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RG"
 ensure_role "$OPERATOR_OBJECT_ID" User "CDX JIT VM SSH Access" "$JUMP_ID"
 ensure_role "$OPERATOR_OBJECT_ID" User "CDX JIT VM Read Access" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RG"
+# Jump VM Managed Identity needs read-only access on the hub RG so its
+# systemd timer can auto-sync socat forwarders if ACI private IPs change.
+ensure_role "$JUMP_MI_PRINCIPAL_ID" ServicePrincipal "Reader" "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RG"
 
 apply_asset_tags \
     "$(az group show --name "$RG" --query id -o tsv)" \
