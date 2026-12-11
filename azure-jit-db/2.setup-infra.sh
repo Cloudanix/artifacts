@@ -3,6 +3,11 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+SAVED_IMAGE_TAG=""
+if [ -f ~/jit-infra.env ]; then
+  SAVED_IMAGE_TAG=$(grep '^IMAGE_TAG=' ~/jit-infra.env | head -1 | cut -d= -f2- || true)
+fi
+
 # ============================================================
 # Script 2: JIT Database Access Infrastructure Setup
 #
@@ -68,6 +73,17 @@ read -p "CDX_SIGNATURE_SECRET_KEY: " CDX_SIGN_KEY
 read -p "CDX_SENTRY_DSN (optional): " CDX_SENTRY
 CDX_DC=$(prompt_with_default "CDX_DC (region)" "US")
 CDX_API=$(prompt_with_default "CDX_API_BASE" "https://console.cloudanix.com")
+if [ -z "$SAVED_IMAGE_TAG" ]; then
+  while true; do
+    read -p "Image tag to pull and deploy (for example v0.3.29, not latest): " SAVED_IMAGE_TAG
+    if [[ "$SAVED_IMAGE_TAG" =~ ^[A-Za-z0-9._-]+$ && "$SAVED_IMAGE_TAG" != "latest" ]]; then
+      break
+    fi
+    echo "Enter one immutable tag. latest is not accepted."
+  done
+else
+  echo "Image tag: $SAVED_IMAGE_TAG (from ~/jit-infra.env)"
+fi
 
 echo ""
 echo "PostgreSQL configuration:"
@@ -489,6 +505,23 @@ az role assignment delete \
 echo ""
 echo "[9/12] Configuring Jump Box with socat..."
 
+# Let the Jump Box Managed Identity read ACI IPs in this RG. The self-healing
+# timer below uses this to re-point socat when container private IPs change.
+SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+JUMPBOX_PRINCIPAL_ID=$(az vm show \
+  --resource-group "$RESOURCE_GROUP" \
+  --name "$JUMPBOX_VM_NAME" \
+  --query identity.principalId -o tsv)
+az role assignment create \
+  --assignee-object-id "$JUMPBOX_PRINCIPAL_ID" \
+  --assignee-principal-type ServicePrincipal \
+  --role "Reader" \
+  --scope "/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}" \
+  --output none
+echo "   Jump Box Managed Identity: Reader on $RESOURCE_GROUP"
+
+# Initial targets. The sync timer rewrites these to the live ACI IPs once the
+# containers exist (step 3 below).
 # Expected ACI IPs (will be set after deployment)
 PROXYSQL_IP="10.0.6.5"
 PROXYSERVER_IP="10.0.6.6"
@@ -504,6 +537,83 @@ apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
   socat default-mysql-client postgresql-client \
   telnet netcat-openbsd curl jq vim htop
+
+echo "Installing self-healing ACI IP sync..."
+
+# Sync script. Subscription and resource group come from instance metadata, so
+# this remote script needs no values baked in from the local machine.
+cat > /usr/local/bin/cdx-sync-forwarders.sh << 'SYNC_EOF'
+#!/usr/bin/env bash
+# Re-points each socat forwarder at the current private IP of its ACI group.
+set -euo pipefail
+META='http://169.254.169.254/metadata/instance/compute'
+SUB="$(curl -fsS -H 'Metadata: true' "$META/subscriptionId?api-version=2021-02-01&format=text")"
+RG="$(curl -fsS -H 'Metadata: true' "$META/resourceGroupName?api-version=2021-02-01&format=text")"
+
+TOKEN="$(curl -fsS -H 'Metadata: true' \
+  'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F' \
+  | jq -r .access_token)"
+
+restart=()
+while read -r unit lport group gport; do
+  [[ -z "${unit:-}" || "$unit" == \#* ]] && continue
+  ip="$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+    "https://management.azure.com/subscriptions/$SUB/resourceGroups/$RG/providers/Microsoft.ContainerInstance/containerGroups/$group?api-version=2023-05-01" \
+    | jq -r '.properties.ipAddress.ip // empty')"
+  if [[ -z "$ip" ]]; then
+    echo "no IP for $group, keeping current forwarder"
+    continue
+  fi
+  exec_line="ExecStart=/usr/bin/socat TCP-LISTEN:$lport,bind=127.0.0.1,fork,reuseaddr TCP:$ip:$gport"
+  unit_file="/etc/systemd/system/$unit.service"
+  if ! grep -qxF "$exec_line" "$unit_file" 2>/dev/null; then
+    printf '[Unit]\nDescription=Socat forward to %s\nAfter=network-online.target\n\n[Service]\nType=simple\n%s\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n' \
+      "$group" "$exec_line" > "$unit_file"
+    restart+=("$unit")
+    echo "$unit: re-pointed to $ip:$gport"
+  fi
+done < /etc/cdx/forwarders.conf
+
+if (( ${#restart[@]} )); then
+  systemctl daemon-reload
+  systemctl restart "${restart[@]}"
+fi
+echo "sync-ok"
+SYNC_EOF
+chmod 755 /usr/local/bin/cdx-sync-forwarders.sh
+
+# Forwarder map: unit, local port, container group, container port.
+mkdir -p /etc/cdx
+cat > /etc/cdx/forwarders.conf << 'CONF_EOF'
+# unit                  local_port  aci_group     aci_port
+socat-proxysql-psql     6133        proxysql      6133
+socat-proxysql-mysql    6033        proxysql      6033
+socat-dam-server        8080        dam-server    8080
+socat-proxyserver       8079        proxyserver   8079
+CONF_EOF
+
+cat > /etc/systemd/system/cdx-sync-forwarders.service << 'UNIT_EOF'
+[Unit]
+Description=Sync jump box forwarders with ACI private IPs
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cdx-sync-forwarders.sh
+UNIT_EOF
+
+cat > /etc/systemd/system/cdx-sync-forwarders.timer << 'TIMER_EOF'
+[Unit]
+Description=Run cdx-sync-forwarders every 30 seconds
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+TIMER_EOF
 
 echo "Creating socat systemd services..."
 
@@ -527,7 +637,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/socat TCP-LISTEN:${local_port},fork,reuseaddr TCP:${target_ip}:${target_port}
+ExecStart=/usr/bin/socat TCP-LISTEN:${local_port},bind=127.0.0.1,fork,reuseaddr TCP:${target_ip}:${target_port}
 Restart=always
 RestartSec=5
 
@@ -540,6 +650,10 @@ SVC
   systemctl start socat-${name}.service
   echo "   socat-${name}: localhost:${local_port} → ${target_ip}:${target_port}"
 done
+
+systemctl daemon-reload
+systemctl enable cdx-sync-forwarders.timer
+systemctl start cdx-sync-forwarders.timer
 
 # Create helper aliases
 cat >> /etc/bash.bashrc << 'ALIASES'
@@ -594,6 +708,7 @@ SMB_STORAGE_NAME=$SMB_STORAGE_NAME
 BLOB_STORAGE_NAME=$BLOB_STORAGE_NAME
 ACR_NAME=$ACR_NAME
 ACR_SERVER=$ACR_SERVER
+IMAGE_TAG=$SAVED_IMAGE_TAG
 JUMPBOX_VM_NAME=$JUMPBOX_VM_NAME
 JUMPBOX_PUBLIC_IP=$JUMPBOX_PUBLIC_IP
 EOF
