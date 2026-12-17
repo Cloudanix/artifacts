@@ -3,8 +3,9 @@
 # AWS JIT Database — Master Orchestrator
 # =============================================================================
 # Usage:
-#   ./setup.sh            — Run the setup wizard
-#   ./setup.sh --cleanup  — Tear down resources created by a previous setup
+#   ./setup.sh                      — Run the setup wizard
+#   ./setup.sh --cleanup            — Tear down resources created by a previous setup
+#   ./setup.sh --cleanup --dry-run  — Show what cleanup would delete, delete nothing
 # =============================================================================
 set -euo pipefail
 
@@ -28,7 +29,7 @@ STATE_FILE="$SCRIPT_DIR/.state.json"
 # =============================================================================
 # ARGUMENT PARSING
 # =============================================================================
-# Supported (customer-facing): --cleanup, --share
+# Supported (customer-facing): --cleanup [--dry-run], --share
 # Hidden (internal/ops):        --sync-ecr
 #   --sync-ecr switches image sourcing from the default ECR pull-through cache
 #   to the legacy docker pull/tag/push sync. Not shown in help or the menu.
@@ -40,6 +41,7 @@ for _arg in "$@"; do
     case "$_arg" in
         --sync-ecr) CDX_ECR_MODE="sync" ;;
         --cleanup|--share) MODE_ARG="$_arg" ;;
+        --dry-run) export CDX_CL_DRY_RUN=true ;;   # with --cleanup: show the plan only
         *) ;;
     esac
 done
@@ -77,11 +79,8 @@ if [[ "$MODE_ARG" == "--cleanup" ]]; then
         echo ""
     fi
 
-    warn "This removes JIT VM resources discovered in the CURRENT account/region."
-    if ! prompt_yes_no "Proceed with cleanup? This will remove created resources" "n"; then
-        info "Cleanup cancelled."
-        exit 0
-    fi
+    # cleanup.sh prints the plan (region, account, every resource) and asks
+    # for confirmation before deleting anything.
 
     if [[ -f "$SCRIPT_DIR/cleanup/cleanup.sh" ]]; then
         source "$SCRIPT_DIR/cleanup/cleanup.sh"

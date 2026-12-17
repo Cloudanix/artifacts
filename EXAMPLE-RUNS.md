@@ -317,24 +317,39 @@ Resume from where you left off? (y/n) [y]: y
 ## 5. Cleanup Mode
 
 ```
-$ cd aws-jit-db && ./setup.sh --cleanup
+$ cd aws-jit-db && ./setup.sh --cleanup          # add --dry-run to only print the plan
 
 === Cleanup: AWS JIT Database ===
 
-The following steps were completed:
+[12:00:01] [INFO] State file found — will use it for resource hints.
+[12:00:01] [STEP] ━━━ Discovering JIT DB resources ━━━
+[12:00:01] [INFO] Account: 123456789012 | Region: us-east-1 | Project: cdx-jit-db | Recorded scope: new-vpc
 
-  ✓ Sync ECR Images (JIT Workload Account)
-  ✓ Install Workloads (New VPC) (JIT Workload Account)
-  ✓ Create VPC Peering Request (JIT Workload Account)
-  ✓ Accept VPC Peering (DB Account) (Database/RDS Account)
-  ✓ Extend Role Permissions (DB Account) (Database/RDS Account)
-  ✓ Extend Role Trust Policy (DB Account) (Database/RDS Account)
-  ✓ Update ECS Assume Role Policy (JIT Workload Account)
-  ✓ Create SSO Permission Set (Management Account (SSO))
+Cleanup plan — us-east-1
+Will delete:
+  • ECS cluster cdx-jit-db-cluster with services: proxysql proxyserver query-logging
+  • EFS fs-0bbb222 (proxy data)
+  • Secret CDX_SECRETS (permanently, no recovery window)
+  • VPC peering pcx-0eee555 (vpc-0abc123 ↔ vpc-0def456 acct 210987654321), plus routes to it in this account
+  • IAM role cdx-jit-db-ECSRole
+  • Security group cdx-jit-db-ecs-sg (sg-0aaa111) in vpc-0abc123
+  • VPC vpc-0abc123 (10.50.0.0/16) created by JIT DB, with its subnets, NAT gateway + its Elastic IP, IGW, route tables
+  ...
+Will ask separately:
+  • S3 bucket cdx-jit-db-logs-acme (query/audit logs)
+Never touched: VPCs you created, their subnets/route tables/NAT/IGW, and any other Elastic IP.
 
-Proceed with cleanup? This will remove all created resources (y/n) [n]: y
-...cleanup executes in reverse order...
+Delete the resources listed above from account 123456789012 (us-east-1)? (y/n) [n]: y
+Permanently delete S3 bucket cdx-jit-db-logs-acme and ALL its contents (query/audit logs)? (y/n) [n]: n
+...deletes, waiting for ECS/EFS/NAT to finish, then re-checks...
+[12:06:40] [STEP] ━━━ Verifying ━━━
+[12:06:42] [OK] Nothing unexpected left in us-east-1.
+[12:06:42] [OK] JIT DB cleanup complete.
 ```
+
+A VPC is deleted only when Cloudanix created it (Name tag `cdx-jit-db-vpc` plus a
+Cloudanix tag) and nothing else is attached to it. In Existing VPC / Same-account
+scopes only the security groups Cloudanix added are removed from your VPC.
 
 ---
 

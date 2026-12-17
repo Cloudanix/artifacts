@@ -1167,6 +1167,568 @@ require_env() {
 }
 
 # =============================================================================
+# CLEANUP HELPERS (used by aws-jit-*/cleanup/cleanup.sh)
+# =============================================================================
+# Shared building blocks for the discovery-based AWS JIT teardown scripts.
+# The rules they follow:
+#   - Only touch resources we can attribute to Cloudanix: fixed names, our
+#     tags, or IDs recorded in state. Anything else is reported, never deleted.
+#   - Never report success for a call that failed. Failures are collected in
+#     CDX_CL_FAILURES and printed at the end.
+#   - Wait on real AWS state (waiters / polling), not fixed sleeps.
+# Callers run with `set +e`: every helper checks its own result.
+# =============================================================================
+
+CDX_CL_FAILURES=()
+CDX_CL_NOTES=()
+declare -gA CDX_CL_KEPT=()  # resource id -> reason it was deliberately kept
+
+# CLI error text that means "already gone" (treated as success).
+_CDX_CL_GONE_RE='NotFound|NoSuchBucket|NoSuchEntity|does not exist|InvalidVpcPeeringConnectionID|InvalidAllocationID|InvalidGroup\.NotFound|InvalidVpcID|InvalidSubnetID|InvalidRouteTableID|InvalidInternetGatewayID|InvalidNetworkInterfaceID|InvalidVpcEndpointId|InvalidNatGatewayID|ResourceNotFoundException|ClusterNotFoundException|ServiceNotFoundException|FileSystemNotFound|MountTargetNotFound|AccessPointNotFound|NamespaceNotFound|ServiceNotFound'
+# CLI error text that means "still in use, try again shortly".
+_CDX_CL_RETRY_RE='DependencyViolation|InUse|in use|ResourceInUse|has dependencies|ClusterContainsServices|ClusterContainsTasks|IncorrectState|ResourceInUseException'
+
+_cdx_cl_fail() {
+    local msg
+    msg=$(printf '%s\n' "$2" | grep -v '^[[:space:]]*$' | tail -1)
+    warn "FAILED: $1 — ${msg:-unknown error}"
+    CDX_CL_FAILURES+=("$1 — ${msg:-unknown error}")
+}
+
+# cdx_cl_run DESCRIPTION CMD [ARGS...]
+#   Runs CMD; prints ok on success or "already gone", records a failure otherwise.
+cdx_cl_run() {
+    local desc="$1"; shift
+    local err
+    if err=$("$@" 2>&1 >/dev/null); then ok "$desc"; return 0; fi
+    if grep -qE "$_CDX_CL_GONE_RE" <<< "$err"; then ok "$desc (already gone)"; return 0; fi
+    _cdx_cl_fail "$desc" "$err"
+    return 1
+}
+
+# cdx_cl_run_retry TRIES DELAY_SECONDS DESCRIPTION CMD [ARGS...]
+#   Like cdx_cl_run, but retries while AWS reports the resource is still in use.
+cdx_cl_run_retry() {
+    local tries="$1" delay="$2" desc="$3"; shift 3
+    local i err=""
+    for (( i = 1; i <= tries; i++ )); do
+        if err=$("$@" 2>&1 >/dev/null); then ok "$desc"; return 0; fi
+        if grep -qE "$_CDX_CL_GONE_RE" <<< "$err"; then ok "$desc (already gone)"; return 0; fi
+        grep -qE "$_CDX_CL_RETRY_RE" <<< "$err" || break
+        if (( i < tries )); then
+            info "  still in use, retrying in ${delay}s ($i/$tries)..."
+            sleep "$delay"
+        fi
+    done
+    _cdx_cl_fail "$desc" "$err"
+    return 1
+}
+
+# cdx_cl_keep ID REASON — record that a resource was deliberately left in place.
+cdx_cl_keep() { CDX_CL_KEPT["$1"]="$2"; }
+
+# cdx_cl_resolve_region STATE_REGION
+#   Region precedence: state file → AWS_REGION / AWS_DEFAULT_REGION (CloudShell
+#   sets these) → ~/.aws/config. `aws configure get region` reads only the
+#   config file, so the environment must be checked first. Prints "" if unknown.
+cdx_cl_resolve_region() {
+    local r="${1:-}"
+    [[ -z "$r" ]] && r="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+    [[ -z "$r" ]] && r="$(aws configure get region 2>/dev/null || true)"
+    printf '%s' "$r"
+}
+
+# cdx_cl_tags_owned TAGS_JSON
+#   True if a tag list ([{Key,Value}] or [{key,value}]) carries a Cloudanix
+#   ownership marker used by the current or legacy setup scripts.
+cdx_cl_tags_owned() {
+    jq -e '
+      [ .[]? | { k: ((.Key // .key // "") | ascii_downcase),
+                 v: ((.Value // .value // "") | ascii_downcase) } ]
+      | any(.[];
+            (.k == "asset-owner" and .v == "cloudanix")
+         or (.k == "owner"       and .v == "cloudanix")
+         or (.k == "created_by"  and .v == "cloudanix")
+         or (.k == "purpose" and (.v | IN("database-iam-jit","db-jit","jit_db","vm-jit","jit_vm",
+                                           "eks-jit","jit_k8s","cdx-jit-k8s","cdx-jit-db","cdx-jit-vm"))))
+    ' > /dev/null 2>&1 <<< "${1:-[]}"
+}
+
+# cdx_cl_foreign_enis VPC_ID SG_NAME_PREFIX
+#   Prints one line per network interface in the VPC that JIT did not create:
+#   anything except NAT gateway ENIs and ENIs whose security groups all start
+#   with SG_NAME_PREFIX. Fails closed: if the ENIs cannot be listed, prints a
+#   line so the caller keeps the VPC.
+cdx_cl_foreign_enis() {
+    local out
+    if ! out=$(aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$1" --output json 2>&1); then
+        echo "unknown  -  could not list network interfaces: $(printf '%s' "$out" | tail -1)"
+        return 0
+    fi
+    jq -r --arg p "$2" '.NetworkInterfaces[]?
+        | select(.InterfaceType != "nat_gateway")
+        | select(((.Groups // []) | length) == 0
+                 or any(.Groups[]; (.GroupName | startswith($p)) | not))
+        | "\(.NetworkInterfaceId)  \(.InterfaceType // "interface")  \(.Description // "")"' <<< "$out"
+}
+
+# cdx_cl_foreign_peerings VPC_ID [OUR_PCX_ID...]
+#   Prints live peering connections on the VPC that are not in our list.
+cdx_cl_foreign_peerings() {
+    local vpc="$1"; shift
+    local ours=" $* " side p
+    for side in requester-vpc-info accepter-vpc-info; do
+        for p in $(aws ec2 describe-vpc-peering-connections \
+            --filters "Name=${side}.vpc-id,Values=$vpc" "Name=status-code,Values=active,pending-acceptance,provisioning" \
+            --query 'VpcPeeringConnections[].VpcPeeringConnectionId' --output text 2>/dev/null); do
+            [[ "$ours" == *" $p "* ]] || echo "$p"
+        done
+    done | sort -u
+}
+
+# cdx_cl_classify_vpc VPC_ID SG_NAME_PREFIX TAGS_JSON PRODUCT_LABEL [OUR_PCX_ID...]
+#   Decides what cleanup may do with a VPC found by our Name tag. Prints:
+#     line 1: delete | keep | ask
+#     line 2: one-line reason (empty for delete)
+#     line 3+: details (foreign ENIs / peerings)
+#   keep  — something JIT did not create lives in or peers with the VPC
+#   ask   — Name tag matches but no Cloudanix ownership tag
+#   delete— ours and nothing foreign attached
+cdx_cl_classify_vpc() {
+    local vpc="$1" prefix="$2" tags="$3" label="$4"; shift 4
+    local fe fp n
+    fe=$(cdx_cl_foreign_enis "$vpc" "$prefix")
+    fp=$(cdx_cl_foreign_peerings "$vpc" "$@")
+    if [[ -n "$fe" || -n "$fp" ]]; then
+        n=$( { [[ -n "$fe" ]] && printf '%s\n' "$fe"; [[ -n "$fp" ]] && printf '%s\n' $fp; } | grep -c . )
+        echo "keep"
+        echo "has $n network interface(s)/peering(s) not created by $label"
+        [[ -n "$fe" ]] && printf '%s\n' "$fe"
+        [[ -n "$fp" ]] && printf 'peering %s\n' $fp
+    elif cdx_cl_tags_owned "$tags"; then
+        echo "delete"; echo ""
+    else
+        echo "ask"
+        echo "Name tag matches but it has no Cloudanix ownership tag"
+    fi
+}
+
+# cdx_cl_delete_peering PCX_ID
+#   Removes routes in THIS account that point at the peering (hub, existing
+#   customer VPC, or a same-account DB/VM/EKS VPC), then deletes the peering.
+#   Routes in other accounts must be removed there.
+cdx_cl_delete_peering() {
+    local pcx="$1" rt cidr cidr6
+    while read -r rt cidr cidr6; do
+        [[ -z "$rt" ]] && continue
+        if [[ -n "$cidr" && "$cidr" != "-" ]]; then
+            cdx_cl_run "Route removed: $rt $cidr → $pcx" \
+                aws ec2 delete-route --route-table-id "$rt" --destination-cidr-block "$cidr"
+        fi
+        if [[ -n "$cidr6" && "$cidr6" != "-" ]]; then
+            cdx_cl_run "Route removed: $rt $cidr6 → $pcx" \
+                aws ec2 delete-route --route-table-id "$rt" --destination-ipv6-cidr-block "$cidr6"
+        fi
+    done < <(aws ec2 describe-route-tables --filters "Name=route.vpc-peering-connection-id,Values=$pcx" \
+                --output json 2>/dev/null \
+             | jq -r --arg p "$pcx" '.RouteTables[]? | .RouteTableId as $rt | .Routes[]?
+                   | select(.VpcPeeringConnectionId == $p)
+                   | "\($rt) \(.DestinationCidrBlock // "-") \(.DestinationIpv6CidrBlock // "-")"')
+    cdx_cl_run "VPC peering deleted: $pcx" aws ec2 delete-vpc-peering-connection --vpc-peering-connection-id "$pcx"
+}
+
+# cdx_cl_cluster_services CLUSTER — prints the names of the cluster's ACTIVE services.
+cdx_cl_cluster_services() {
+    local arns i
+    mapfile -t arns < <(aws ecs list-services --cluster "$1" --query 'serviceArns' --output text 2>/dev/null \
+        | tr '\t' '\n' | awk 'NF && $0 != "None"')
+    for (( i = 0; i < ${#arns[@]}; i += 10 )); do
+        aws ecs describe-services --cluster "$1" --services "${arns[@]:i:10}" \
+            --query 'services[?status==`ACTIVE`].serviceName' --output text 2>/dev/null
+    done | tr '\t' '\n' | awk 'NF && $0 != "None"'
+}
+
+# cdx_cl_delete_services CLUSTER SERVICE...
+#   Scales each service to 0, deletes it, and waits until it is INACTIVE so the
+#   task ENIs are released before SGs/subnets/EFS are deleted.
+cdx_cl_delete_services() {
+    local cluster="$1"; shift
+    local s deleted=()
+    for s in "$@"; do
+        aws ecs update-service --cluster "$cluster" --service "$s" --desired-count 0 > /dev/null 2>&1
+        if cdx_cl_run "ECS service deleted: $cluster/$s" \
+            aws ecs delete-service --cluster "$cluster" --service "$s" --force; then
+            deleted+=("$s")
+        fi
+    done
+    (( ${#deleted[@]} == 0 )) && return 0
+    info "Waiting for ECS services in $cluster to stop (up to 10 min)..."
+    aws ecs wait services-inactive --cluster "$cluster" --services "${deleted[@]}" 2>/dev/null \
+        || warn "Some services in $cluster are still draining; later steps retry while resources are in use."
+}
+
+# cdx_cl_deregister_task_families FAMILY...
+#   Deregisters ACTIVE revisions whose family is exactly FAMILY or FAMILY-<n>.
+#   (--family-prefix alone would also match unrelated families like proxysql-prod.)
+cdx_cl_deregister_task_families() {
+    local fam arn f n=0
+    for fam in "$@"; do
+        for arn in $(aws ecs list-task-definitions --family-prefix "$fam" --status ACTIVE \
+            --query 'taskDefinitionArns' --output text 2>/dev/null); do
+            f="${arn##*/}"; f="${f%:*}"
+            [[ "$f" == "$fam" || "$f" =~ ^"$fam"-[0-9]+$ ]] || continue
+            if cdx_cl_run "Task definition deregistered: ${arn##*/}" \
+                aws ecs deregister-task-definition --task-definition "$arn"; then
+                n=$((n + 1))
+            fi
+        done
+    done
+    info "Task definition revisions deregistered: $n"
+}
+
+# cdx_cl_delete_namespace NAMESPACE_ID — deletes its services, then the namespace.
+cdx_cl_delete_namespace() {
+    local ns="$1" svc
+    for svc in $(aws servicediscovery list-services --filters "Name=NAMESPACE_ID,Values=$ns,Condition=EQ" \
+        --query 'Services[].Id' --output text 2>/dev/null); do
+        cdx_cl_run_retry 6 10 "Service discovery service deleted: $svc" \
+            aws servicediscovery delete-service --id "$svc"
+    done
+    local op out tries=0 st
+    if ! out=$(aws servicediscovery delete-namespace --id "$ns" --query 'OperationId' --output text 2>&1); then
+        if grep -qE "$_CDX_CL_GONE_RE" <<< "$out"; then ok "Service Connect namespace already gone: $ns"; return 0; fi
+        _cdx_cl_fail "Service Connect namespace deleted: $ns" "$out"; return 1
+    fi
+    op="$out"
+    # Namespace deletion is asynchronous; wait for the operation to finish.
+    while (( tries < 30 )); do
+        st=$(aws servicediscovery get-operation --operation-id "$op" --query 'Operation.Status' --output text 2>/dev/null)
+        case "$st" in
+            SUCCESS) ok "Service Connect namespace deleted: $ns"; return 0 ;;
+            FAIL)    _cdx_cl_fail "Service Connect namespace deleted: $ns" \
+                         "$(aws servicediscovery get-operation --operation-id "$op" --query 'Operation.ErrorMessage' --output text 2>/dev/null)"
+                     return 1 ;;
+        esac
+        sleep 5; tries=$((tries + 1))
+    done
+    warn "Namespace $ns deletion still in progress (operation $op)"
+}
+
+# cdx_cl_delete_efs FILE_SYSTEM_ID — mount targets (waited), access points, file system.
+cdx_cl_delete_efs() {
+    local fs="$1" x n waited=0
+    for x in $(aws efs describe-mount-targets --file-system-id "$fs" \
+        --query 'MountTargets[].MountTargetId' --output text 2>/dev/null); do
+        cdx_cl_run "EFS mount target deleted: $x" aws efs delete-mount-target --mount-target-id "$x"
+    done
+    while n=$(aws efs describe-mount-targets --file-system-id "$fs" \
+              --query 'length(MountTargets)' --output text 2>/dev/null) && [[ "$n" != "0" ]]; do
+        if (( waited >= 300 )); then warn "EFS $fs still has $n mount target(s) after 5 min"; break; fi
+        sleep 10; waited=$((waited + 10))
+    done
+    for x in $(aws efs describe-access-points --file-system-id "$fs" \
+        --query 'AccessPoints[].AccessPointId' --output text 2>/dev/null); do
+        cdx_cl_run "EFS access point deleted: $x" aws efs delete-access-point --access-point-id "$x"
+    done
+    cdx_cl_run_retry 6 15 "EFS deleted: $fs" aws efs delete-file-system --file-system-id "$fs"
+}
+
+# cdx_cl_wait_sg_free SG_ID [TIMEOUT_SECONDS]
+#   Waits until no network interface uses the security group.
+cdx_cl_wait_sg_free() {
+    local sg="$1" timeout="${2:-300}" waited=0 n
+    while n=$(aws ec2 describe-network-interfaces --filters "Name=group-id,Values=$sg" \
+              --query 'length(NetworkInterfaces)' --output text 2>/dev/null) && [[ "$n" != "0" ]]; do
+        if (( waited >= timeout )); then
+            warn "$n network interface(s) still use $sg after ${timeout}s"
+            return 1
+        fi
+        info "  waiting for $n network interface(s) to release $sg..."
+        sleep 15; waited=$((waited + 15))
+    done
+    return 0
+}
+
+# cdx_cl_delete_sg SG_ID LABEL — waits until unused, then deletes.
+cdx_cl_delete_sg() {
+    cdx_cl_wait_sg_free "$1" 300
+    cdx_cl_run_retry 4 15 "Security group deleted: $2 ($1)" aws ec2 delete-security-group --group-id "$1" \
+        || CDX_CL_NOTES+=("Security group $2 ($1) could not be deleted. If another security group references it in a rule, remove that rule and re-run cleanup.")
+}
+
+# cdx_cl_delete_nat_gateways VPC_ID
+#   Deletes the VPC's NAT gateways, waits until they are gone, then releases
+#   ONLY the Elastic IPs those NAT gateways used (and only if still unattached).
+#   Other Elastic IPs in the account are never touched.
+cdx_cl_delete_nat_gateways() {
+    local vpc="$1" live allocs a assoc n
+    # All NATs in the VPC, including ones deleted by an earlier partial run,
+    # so their EIPs are still released.
+    allocs=$(aws ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$vpc" \
+        --query 'NatGateways[].NatGatewayAddresses[].AllocationId' --output text 2>/dev/null | tr '\t' '\n' | sort -u)
+    live=$(aws ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$vpc" "Name=state,Values=pending,available,deleting" \
+        --query 'NatGateways[].NatGatewayId' --output text 2>/dev/null)
+    for n in $live; do
+        cdx_cl_run "NAT gateway deletion started: $n" aws ec2 delete-nat-gateway --nat-gateway-id "$n"
+    done
+    if [[ -n "$live" ]]; then
+        info "Waiting for NAT gateway(s) to finish deleting (usually 1–5 min)..."
+        local waited=0 pending
+        # Poll instead of `aws ec2 wait nat-gateway-deleted`, which older CLIs lack.
+        # shellcheck disable=SC2086
+        while pending=$(aws ec2 describe-nat-gateways --nat-gateway-ids $live \
+                  --query 'NatGateways[?State!=`deleted`].NatGatewayId' --output text 2>/dev/null) \
+              && [[ -n "$pending" && "$pending" != "None" ]]; do
+            if (( waited >= 600 )); then
+                warn "NAT gateway(s) $pending not deleted after 10 min; Elastic IP release may fail — re-run cleanup."
+                break
+            fi
+            sleep 15; waited=$((waited + 15))
+        done
+    fi
+    for a in $allocs; do
+        [[ -z "$a" || "$a" == "None" ]] && continue
+        if ! assoc=$(aws ec2 describe-addresses --allocation-ids "$a" \
+            --query 'Addresses[0].AssociationId' --output text 2>/dev/null); then
+            continue   # already released
+        fi
+        if [[ -n "$assoc" && "$assoc" != "None" ]]; then
+            cdx_cl_keep "$a" "Elastic IP is now attached to something else"
+            info "Kept Elastic IP $a — it is attached to another resource"
+            continue
+        fi
+        cdx_cl_run "Elastic IP released: $a (was used by the NAT gateway)" \
+            aws ec2 release-address --allocation-id "$a"
+    done
+}
+
+# cdx_cl_teardown_vpc VPC_ID SG_NAME_PREFIX
+#   Deletes a VPC that Cloudanix created, and everything left inside it.
+#   The caller must already have decided the VPC is ours; this re-checks for
+#   foreign network interfaces first and refuses if any appeared.
+cdx_cl_teardown_vpc() {
+    local vpc="$1" prefix="$2" foreign x ids sg rules waited
+    step "Cloudanix VPC $vpc"
+
+    foreign=$(cdx_cl_foreign_enis "$vpc" "$prefix")
+    if [[ -n "$foreign" ]]; then
+        warn "Keeping VPC $vpc — it now has network interfaces JIT did not create:"
+        printf '      %s\n' "$foreign"
+        cdx_cl_keep "$vpc" "has network interfaces not created by JIT"
+        return 1
+    fi
+
+    # 1. VPC endpoints (they hold ENIs)
+    ids=$(aws ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$vpc" \
+        --query 'VpcEndpoints[?State!=`deleted` && State!=`deleting`].VpcEndpointId' --output text 2>/dev/null)
+    for x in $ids; do
+        cdx_cl_run "VPC endpoint deleted: $x" aws ec2 delete-vpc-endpoints --vpc-endpoint-ids "$x"
+    done
+
+    # 2. NAT gateways + their Elastic IPs only
+    cdx_cl_delete_nat_gateways "$vpc"
+
+    # 3. Wait for ENIs (ECS tasks, EFS, endpoints) to detach, then remove leftovers
+    waited=0
+    while x=$(aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpc" "Name=status,Values=in-use" \
+              --query 'length(NetworkInterfaces)' --output text 2>/dev/null) && [[ "$x" != "0" ]]; do
+        if (( waited >= 600 )); then warn "$x network interface(s) still in use in $vpc after 10 min"; break; fi
+        info "  waiting for $x network interface(s) in $vpc to detach..."
+        sleep 15; waited=$((waited + 15))
+    done
+    for x in $(aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpc" "Name=status,Values=available" \
+        --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null); do
+        cdx_cl_run "Network interface deleted: $x" aws ec2 delete-network-interface --network-interface-id "$x"
+    done
+
+    # 4. Security groups: drop group-to-group rules first so SGs that reference
+    #    each other can be deleted, then delete every non-default SG.
+    for sg in $(aws ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc" \
+        --query 'SecurityGroups[].GroupId' --output text 2>/dev/null); do
+        rules=$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$sg" \
+            --query 'SecurityGroupRules[?ReferencedGroupInfo.GroupId!=null && !IsEgress].SecurityGroupRuleId' --output text 2>/dev/null)
+        # shellcheck disable=SC2086
+        [[ -n "$rules" ]] && aws ec2 revoke-security-group-ingress --group-id "$sg" --security-group-rule-ids $rules > /dev/null 2>&1
+        rules=$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$sg" \
+            --query 'SecurityGroupRules[?ReferencedGroupInfo.GroupId!=null && IsEgress].SecurityGroupRuleId' --output text 2>/dev/null)
+        # shellcheck disable=SC2086
+        [[ -n "$rules" ]] && aws ec2 revoke-security-group-egress --group-id "$sg" --security-group-rule-ids $rules > /dev/null 2>&1
+    done
+    ids=$(aws ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc" \
+        --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null)
+    for sg in $ids; do
+        cdx_cl_run_retry 6 15 "Security group deleted: $sg" aws ec2 delete-security-group --group-id "$sg"
+    done
+
+    # 5. Subnets
+    for x in $(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$vpc" \
+        --query 'Subnets[].SubnetId' --output text 2>/dev/null); do
+        cdx_cl_run_retry 6 15 "Subnet deleted: $x" aws ec2 delete-subnet --subnet-id "$x"
+    done
+
+    # 6. Internet gateways
+    for x in $(aws ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$vpc" \
+        --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null); do
+        cdx_cl_run_retry 4 15 "Internet gateway detached: $x" \
+            aws ec2 detach-internet-gateway --internet-gateway-id "$x" --vpc-id "$vpc" \
+            && cdx_cl_run "Internet gateway deleted: $x" aws ec2 delete-internet-gateway --internet-gateway-id "$x"
+    done
+
+    # 7. Route tables (all except the main one, which goes with the VPC)
+    while read -r x; do
+        [[ -z "$x" ]] && continue
+        local assoc
+        for assoc in $(aws ec2 describe-route-tables --route-table-ids "$x" \
+            --query 'RouteTables[0].Associations[?!Main].RouteTableAssociationId' --output text 2>/dev/null); do
+            aws ec2 disassociate-route-table --association-id "$assoc" > /dev/null 2>&1
+        done
+        cdx_cl_run "Route table deleted: $x" aws ec2 delete-route-table --route-table-id "$x"
+    done < <(aws ec2 describe-route-tables --filters "Name=vpc-id,Values=$vpc" --output json 2>/dev/null \
+             | jq -r '.RouteTables[]? | select(any(.Associations[]?; .Main == true) | not) | .RouteTableId')
+
+    # 8. The VPC itself
+    cdx_cl_run_retry 6 15 "VPC deleted: $vpc" aws ec2 delete-vpc --vpc-id "$vpc"
+}
+
+# cdx_cl_delete_role ROLE_NAME
+#   Detaches managed policies, deletes inline policies, removes the role from
+#   instance profiles, then deletes the role. Managed policies are NOT deleted
+#   here — use cdx_cl_delete_policy_if_unused for policies we created.
+cdx_cl_delete_role() {
+    local role="$1" x
+    aws iam get-role --role-name "$role" > /dev/null 2>&1 || return 0
+    for x in $(aws iam list-attached-role-policies --role-name "$role" \
+        --query 'AttachedPolicies[].PolicyArn' --output text 2>/dev/null); do
+        cdx_cl_run "Detached ${x##*/} from $role" aws iam detach-role-policy --role-name "$role" --policy-arn "$x"
+    done
+    for x in $(aws iam list-role-policies --role-name "$role" --query 'PolicyNames' --output text 2>/dev/null); do
+        cdx_cl_run "Inline policy deleted: $role/$x" aws iam delete-role-policy --role-name "$role" --policy-name "$x"
+    done
+    for x in $(aws iam list-instance-profiles-for-role --role-name "$role" \
+        --query 'InstanceProfiles[].InstanceProfileName' --output text 2>/dev/null); do
+        cdx_cl_run "Removed $role from instance profile $x" \
+            aws iam remove-role-from-instance-profile --instance-profile-name "$x" --role-name "$role"
+    done
+    cdx_cl_run "IAM role deleted: $role" aws iam delete-role --role-name "$role"
+}
+
+# cdx_cl_delete_policy_if_unused POLICY_ARN
+#   Deletes a customer-managed policy only when nothing is attached to it any
+#   more. Shared policies (e.g. CdxEcrPullThroughCache used by another JIT
+#   product) are kept automatically.
+cdx_cl_delete_policy_if_unused() {
+    local arn="$1" name="${1##*/}" n v
+    aws iam get-policy --policy-arn "$arn" > /dev/null 2>&1 || return 0
+    n=$(aws iam list-entities-for-policy --policy-arn "$arn" \
+        --query '[length(PolicyRoles), length(PolicyUsers), length(PolicyGroups)] | sum(@)' --output text 2>/dev/null || echo "?")
+    if [[ "$n" != "0" ]]; then
+        info "Kept IAM policy $name — still attached to $n other role/user/group"
+        cdx_cl_keep "$name" "still attached to $n other role/user/group"
+        return 0
+    fi
+    for v in $(aws iam list-policy-versions --policy-arn "$arn" \
+        --query 'Versions[?IsDefaultVersion==`false`].VersionId' --output text 2>/dev/null); do
+        aws iam delete-policy-version --policy-arn "$arn" --version-id "$v" > /dev/null 2>&1
+    done
+    cdx_cl_run "IAM policy deleted: $name" aws iam delete-policy --policy-arn "$arn"
+}
+
+# cdx_cl_delete_instance_profile NAME — removes remaining roles, then deletes it.
+cdx_cl_delete_instance_profile() {
+    local ip="$1" r
+    aws iam get-instance-profile --instance-profile-name "$ip" > /dev/null 2>&1 || return 0
+    for r in $(aws iam get-instance-profile --instance-profile-name "$ip" \
+        --query 'InstanceProfile.Roles[].RoleName' --output text 2>/dev/null); do
+        aws iam remove-role-from-instance-profile --instance-profile-name "$ip" --role-name "$r" > /dev/null 2>&1
+    done
+    cdx_cl_run "Instance profile deleted: $ip" aws iam delete-instance-profile --instance-profile-name "$ip"
+}
+
+# cdx_cl_bucket_region BUCKET — prints the bucket's region; fails if it doesn't exist.
+cdx_cl_bucket_region() {
+    local r
+    r=$(aws s3api get-bucket-location --bucket "$1" --query 'LocationConstraint' --output text 2>/dev/null) || return 1
+    case "$r" in ""|None|null) r="us-east-1" ;; EU) r="eu-west-1" ;; esac
+    printf '%s' "$r"
+}
+
+# cdx_cl_find_buckets NAME_PREFIX REGION — buckets starting with the prefix in REGION.
+cdx_cl_find_buckets() {
+    local b
+    for b in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, '$1')].Name" --output text 2>/dev/null); do
+        [[ "$(cdx_cl_bucket_region "$b" 2>/dev/null)" == "$2" ]] && echo "$b"
+    done
+}
+
+# cdx_cl_bucket_owned BUCKET — true if the bucket carries a Cloudanix tag.
+cdx_cl_bucket_owned() {
+    cdx_cl_tags_owned "$(aws s3api get-bucket-tagging --bucket "$1" --query 'TagSet' --output json 2>/dev/null || echo '[]')"
+}
+
+# cdx_cl_delete_bucket BUCKET
+#   Deletes every object version and delete marker (works for versioned
+#   buckets, unlike `aws s3 rb --force`), then deletes the bucket.
+cdx_cl_delete_bucket() {
+    local b="$1" region page tmp n out total=0
+    if ! region=$(cdx_cl_bucket_region "$b"); then ok "S3 bucket already gone: $b"; return 0; fi
+    tmp=$(mktemp)
+    while :; do
+        if ! page=$(aws s3api list-object-versions --bucket "$b" --region "$region" --max-items 500 --output json 2>&1); then
+            _cdx_cl_fail "Empty S3 bucket $b" "$page"; rm -f "$tmp"; return 1
+        fi
+        [[ -z "$page" ]] && break
+        jq '{Objects: ([(.Versions // [])[], (.DeleteMarkers // [])[]] | map({Key, VersionId})), Quiet: true}' \
+            <<< "$page" > "$tmp" 2>/dev/null
+        n=$(jq '.Objects | length' "$tmp" 2>/dev/null)
+        [[ -z "$n" || "$n" == "0" ]] && break
+        if ! out=$(aws s3api delete-objects --bucket "$b" --region "$region" --delete "file://$tmp" --output json 2>&1); then
+            _cdx_cl_fail "Empty S3 bucket $b" "$out"; rm -f "$tmp"; return 1
+        fi
+        if jq -e '(.Errors // []) | length > 0' <<< "$out" > /dev/null 2>&1; then
+            _cdx_cl_fail "Empty S3 bucket $b" "$(jq -r '.Errors[0] | "\(.Code): \(.Message) (\(.Key))"' <<< "$out")"
+            rm -f "$tmp"; return 1
+        fi
+        total=$((total + n))
+        info "  removed $total object version(s) from $b..."
+    done
+    rm -f "$tmp"
+    cdx_cl_run "S3 bucket deleted: $b" aws s3api delete-bucket --bucket "$b" --region "$region"
+}
+
+# cdx_cl_secret_exists NAME — true if the secret exists and is not scheduled for deletion.
+cdx_cl_secret_exists() {
+    local d
+    d=$(aws secretsmanager describe-secret --secret-id "$1" --query 'DeletedDate' --output text 2>/dev/null) || return 1
+    [[ "$d" == "None" ]]
+}
+
+# cdx_cl_print_summary STATE_FILE DISPLAY_NAME REMAINING_COUNT
+#   Prints failures/notes. Removes the state file only when nothing failed
+#   and nothing unexpected is left, so hints survive for a re-run.
+cdx_cl_print_summary() {
+    local state="$1" name="$2" remaining="${3:-0}" x
+    echo ""
+    if (( ${#CDX_CL_FAILURES[@]} == 0 && remaining == 0 )); then
+        ok "$name cleanup complete."
+        if [[ -n "$state" && -f "$state" ]]; then rm -f "$state" && ok "State file removed"; fi
+    else
+        warn "$name cleanup finished with problems. These steps failed:"
+        for x in "${CDX_CL_FAILURES[@]}"; do warn "  • $x"; done
+        warn "Re-run ./setup.sh --cleanup to retry. It is safe to repeat."
+        [[ -n "$state" && -f "$state" ]] && info "State file kept so the re-run has the same hints."
+    fi
+    if (( ${#CDX_CL_KEPT[@]} > 0 )); then
+        echo ""
+        info "Kept on purpose:"
+        for x in "${!CDX_CL_KEPT[@]}"; do info "  • $x — ${CDX_CL_KEPT[$x]}"; done
+    fi
+    if (( ${#CDX_CL_NOTES[@]} > 0 )); then
+        echo ""
+        for x in "${CDX_CL_NOTES[@]}"; do warn "$x"; done
+    fi
+}
+
+# =============================================================================
 # EXPORT ALL FUNCTIONS
 # =============================================================================
 

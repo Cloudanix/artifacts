@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/Cloudanix/artifacts/main/install.sh
 - **Resumable** — state tracked in `.state.json`, resume after interruption
 - **Multi-account guidance** — colored banners tell you exactly when to switch accounts
 - **All config up front** — enter everything at the start, no mid-flow surprises
-- **Cleanup support** — `./setup.sh --cleanup` tears down all created resources
+- **Cleanup support** — `./setup.sh --cleanup` shows a plan of what it found, asks, then tears it down and re-checks; `--cleanup --dry-run` prints the plan only. VPCs you own are never deleted.
 
 ## Setup Types
 

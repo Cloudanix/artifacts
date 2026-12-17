@@ -50,10 +50,11 @@ teardown() {
     [[ "$output" =~ "Shared library not found" ]]
 }
 
-@test "setup.sh --cleanup exits with error when no state file exists" {
-    run bash "$TEST_DIR/aws-jit-db/setup.sh" --cleanup
-    [ "$status" -ne 0 ]
+@test "setup.sh --cleanup --dry-run discovers without a state file and deletes nothing" {
+    run bash "$TEST_DIR/aws-jit-db/setup.sh" --cleanup --dry-run < /dev/null
+    [ "$status" -eq 0 ]
     [[ "$output" =~ "No state file found" ]]
+    [[ "$output" =~ "Dry run" ]]
 }
 
 @test "state file preserves config across resume" {

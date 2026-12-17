@@ -3,8 +3,9 @@
 # AWS JIT Database — Master Orchestrator
 # =============================================================================
 # Usage:
-#   ./setup.sh            — Run the setup wizard
-#   ./setup.sh --cleanup  — Tear down resources created by a previous setup
+#   ./setup.sh                      — Run the setup wizard
+#   ./setup.sh --cleanup            — Tear down resources created by a previous setup
+#   ./setup.sh --cleanup --dry-run  — Show what cleanup would delete, delete nothing
 # =============================================================================
 set -euo pipefail
 
@@ -29,6 +30,8 @@ STATE_FILE="$SCRIPT_DIR/.state.json"
 # CLEANUP MODE
 # =============================================================================
 
+# --dry-run (with --cleanup) shows the cleanup plan without deleting anything
+for _arg in "$@"; do [[ "$_arg" == "--dry-run" ]] && export CDX_CL_DRY_RUN=true; done
 if [[ "${1:-}" == "--cleanup" ]]; then
     echo ""
     echo -e "${_CLR_BOLD}=== Cleanup: $SETUP_DISPLAY_NAME ===${_CLR_RESET}"
@@ -45,11 +48,8 @@ if [[ "${1:-}" == "--cleanup" ]]; then
         info "This finds JIT EKS resources (bastion, SG, role, peering) automatically."
     fi
 
-    echo ""
-    if ! prompt_yes_no "Proceed with cleanup? This will remove JIT EKS resources it finds" "n"; then
-        info "Cleanup cancelled."
-        exit 0
-    fi
+    # cleanup.sh prints the plan (region, account, every resource) and asks
+    # for confirmation before deleting anything.
 
     if [[ -f "$SCRIPT_DIR/cleanup/cleanup.sh" ]]; then
         source "$SCRIPT_DIR/cleanup/cleanup.sh"

@@ -3,8 +3,9 @@
 # AWS JIT Database — Master Orchestrator
 # =============================================================================
 # Usage:
-#   ./setup.sh            — Run the setup wizard
-#   ./setup.sh --cleanup  — Tear down resources created by a previous setup
+#   ./setup.sh                      — Run the setup wizard
+#   ./setup.sh --cleanup            — Tear down resources created by a previous setup
+#   ./setup.sh --cleanup --dry-run  — Show what cleanup would delete, delete nothing
 # =============================================================================
 set -euo pipefail
 
@@ -28,7 +29,7 @@ STATE_FILE="$SCRIPT_DIR/.state.json"
 # =============================================================================
 # ARGUMENT PARSING
 # =============================================================================
-# Supported (customer-facing): --cleanup, --share
+# Supported (customer-facing): --cleanup [--dry-run], --share
 # Hidden (internal/ops):        --sync-ecr
 #   --sync-ecr switches image sourcing from the default ECR pull-through cache
 #   to the legacy docker pull/tag/push sync (sourcing from public ECR, pushing
@@ -45,6 +46,10 @@ for _arg in "$@"; do
             ;;
         --cleanup|--share)
             MODE_ARG="$_arg"
+            ;;
+        --dry-run)
+            # With --cleanup: show the cleanup plan without deleting anything
+            export CDX_CL_DRY_RUN=true
             ;;
         *)
             # ignore unknown/positional args (kept for backward compatibility)
@@ -72,12 +77,8 @@ if [[ "$MODE_ARG" == "--cleanup" ]]; then
         warn "No state file found — cleanup will DISCOVER resources by name/tag."
         info "This finds JIT DB resources (cluster, services, EFS, VPC, roles) automatically."
     fi
-
-    echo ""
-    if ! prompt_yes_no "Proceed with cleanup? This will remove JIT DB resources it finds" "n"; then
-        info "Cleanup cancelled."
-        exit 0
-    fi
+    # cleanup.sh prints the plan (region, account, every resource) and asks
+    # for confirmation before deleting anything.
 
     if [[ -f "$SCRIPT_DIR/cleanup/cleanup.sh" ]]; then
         source "$SCRIPT_DIR/cleanup/cleanup.sh"
